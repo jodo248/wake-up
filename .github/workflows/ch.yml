@@ -1,7 +1,7 @@
 name: CH
 
 on:
-  # Automatic monthly run (1st of the month, 08:00 UTC).
+  # Automatic monthly run (1st of the month, 00:00 UTC).
   schedule:
     - cron: '0 0 1 * *'
 
@@ -60,129 +60,119 @@ jobs:
           echo "::add-mask::$PROTONVPN_PASSWORD"
           echo "::add-mask::$DISCORD_WEBHOOK_URL"
 
-          # ── Required on headless GitHub runners ───────────────────────────
-          # The CLI connects to the session D-Bus before sign-in. The runner
-          # has no session bus, so start one and export its address.
-          DBUS_SESSION_BUS_ADDRESS="$(
-            dbus-daemon --session --fork --print-address=1 --print-pid=1 \
-              | head -n 1
-          )"
-          export DBUS_SESSION_BUS_ADDRESS
-          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}"
+          # ── Headless GitHub runners have no session D-Bus ─────────────────
+          # The CLI unconditionally connects to the session bus before sign-in.
+          # `dbus-run-session` creates a private, properly-managed session bus
+          # and runs the wrapped command inside it. This is more reliable than
+          # `dbus-daemon --fork --print-address`, which fails with
+          # "Writing to pipe: Broken pipe" in containers.
+          #
+          # The entire sign-in → connect → verify → notify sequence runs inside
+          # the same session bus so the bus address stays valid throughout.
+          dbus-run-session -- bash -euo pipefail -c '
+            export PROTONVPN_USERNAME PROTONVPN_PASSWORD DISCORD_WEBHOOK_URL
+            export COUNTRY
 
-          # Clean any stale user config from previous attempts.
-          rm -rf "$HOME/.config/protonvpn" || true
+            # Clean any stale user config from previous attempts.
+            rm -rf "$HOME/.config/protonvpn" || true
 
-          # Non-interactive sign-in (quoted heredoc → no shell expansion of password).
-          # Run as the normal user, NOT sudo — sudo resets DBUS_SESSION_BUS_ADDRESS
-          # and re-triggers InvalidAddressError.
-          expect <<'EOF'
-          set timeout 60
-          spawn protonvpn signin $env(PROTONVPN_USERNAME)
-          expect {
-            -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
-            timeout { puts "Timed out waiting for password prompt"; exit 1 }
-          }
-          expect eof
-          EOF
+            # Non-interactive sign-in (quoted heredoc → no shell expansion).
+            # Runs as the normal user, NOT sudo.
+            expect <<"EOF"
+            set timeout 60
+            spawn protonvpn signin $env(PROTONVPN_USERNAME)
+            expect {
+              -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
+              timeout { puts "Timed out waiting for password prompt"; exit 1 }
+            }
+            expect eof
+            EOF
 
-          if ! protonvpn info > /dev/null 2>&1; then
-            echo "❌ Sign-in failed. Check credentials and account status." >&2
-            exit 1
-          fi
-          echo "✅ Sign-in successful."
-
-          SUCCESS=0
-          END_TIME=$(( $(date +%s) + 600 ))
-
-          while [ $(date +%s) -lt $END_TIME ]; do
-            echo "Attempting to connect to country: ${COUNTRY}"
-
-            # Connect as the normal user. If this runner's NetworkManager
-            # policy rejects the user, retry with sudo while preserving the
-            # D-Bus + HOME so the CLI still finds the sign-in config.
-            if ! protonvpn connect --country "${COUNTRY}"; then
-              echo "User connect failed; retrying with sudo while preserving env..."
-              sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
-                protonvpn connect --country "${COUNTRY}"
+            if ! protonvpn info > /dev/null 2>&1; then
+              echo "❌ Sign-in failed. Check credentials and account status." >&2
+              exit 1
             fi
-            sleep 5
+            echo "✅ Sign-in successful."
 
-            IP_INFO=$(curl -s https://ipinfo.io/json)
-            ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r '.country // empty')
-            CITY=$(echo "$IP_INFO" | jq -r '.city // "Unknown"')
-            IP=$(echo "$IP_INFO" | jq -r '.ip // empty')
+            SUCCESS=0
+            END_TIME=$(( $(date +%s) + 600 ))
 
-            echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
+            while [ $(date +%s) -lt $END_TIME ]; do
+              echo "Attempting to connect to country: ${COUNTRY}"
 
-            if [ -z "${ACTUAL_COUNTRY}" ]; then
-              echo "Could not determine exit country – disconnecting and retrying..."
-              protonvpn disconnect || true
-              sleep 2
-              continue
+              if ! protonvpn connect --country "${COUNTRY}"; then
+                echo "User connect failed; retrying with sudo while preserving env..."
+                sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
+                  protonvpn connect --country "${COUNTRY}"
+              fi
+              sleep 5
+
+              IP_INFO=$(curl -s https://ipinfo.io/json)
+              ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r ".country // empty")
+              CITY=$(echo "$IP_INFO" | jq -r ".city // \"Unknown\"")
+              IP=$(echo "$IP_INFO" | jq -r ".ip // empty")
+
+              echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
+
+              if [ -z "${ACTUAL_COUNTRY}" ]; then
+                echo "Could not determine exit country – disconnecting and retrying..."
+                protonvpn disconnect || true
+                sleep 2
+                continue
+              fi
+
+              if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
+                SUCCESS=1
+                break
+              else
+                echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
+                protonvpn disconnect || true
+                sleep 2
+              fi
+            done
+
+            if [ "${SUCCESS}" -ne 1 ]; then
+              echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
+              exit 1
             fi
 
-            if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
-              SUCCESS=1
-              break
-            else
-              echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
-              protonvpn disconnect || true
-              sleep 2
+            FINAL_INFO=$(curl -s https://ipinfo.io/json)
+            FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r ".country // empty")
+            FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r ".city    // \"Unknown\"")
+            FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r ".region  // \"Unknown\"")
+            FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r ".org     // \"Unknown\"")
+            FINAL_IP=$(echo "$FINAL_INFO"      | jq -r ".ip      // empty")
+
+            echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
+
+            if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
+              echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
+              exit 1
             fi
-          done
 
-          if [ "${SUCCESS}" -ne 1 ]; then
-            echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
-            exit 1
-          fi
+            # ── Build the Discord message from the LIVE check ─────────────
+            FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
+            MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
 
-          # ── Re-verify the live exit IP right before notifying ─────────────
-          # Guards against a VPN drop in the seconds between the last loop
-          # check and the Discord POST. The values sent are the ones from
-          # THIS fresh check — i.e. the real, current IP at notification time.
-          FINAL_INFO=$(curl -s https://ipinfo.io/json)
-          FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r '.country // empty')
-          FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r '.city    // "Unknown"')
-          FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r '.region  // "Unknown"')
-          FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r '.org     // "Unknown"')
-          FINAL_IP=$(echo "$FINAL_INFO"      | jq -r '.ip      // empty')
+            PAYLOAD=$(jq -n --arg content "$MESSAGE" "{content: \$content}")
 
-          echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
-
-          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
-            echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
-            exit 1
-          fi
-
-          # ── Build the Discord message from the LIVE check ─────────────────
-          FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
-          MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
-
-          # jq -n --arg guarantees valid JSON even if city/ISP contains quotes
-          PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
-
-          echo "📨 Sending Discord notification..."
-          curl -sS -H "Content-Type: application/json" \
-               -X POST --data-binary "$PAYLOAD" \
-               "$DISCORD_WEBHOOK_URL"
+            echo "📨 Sending Discord notification..."
+            curl -sS -H "Content-Type: application/json" \
+                 -X POST --data-binary "$PAYLOAD" \
+                 "$DISCORD_WEBHOOK_URL"
+          '
 
       - name: Clean up VPN state and credentials
         if: always()
         run: |
           set -uo pipefail
 
-          # Recreate a D-Bus session for cleanup too; otherwise
-          # `protonvpn disconnect` / `signout` crash with the same
-          # InvalidAddressError.
-          DBUS_SESSION_BUS_ADDRESS="$(
-            dbus-daemon --session --fork --print-address=1 --print-pid=1 \
-              | head -n 1
-          )" || true
-          export DBUS_SESSION_BUS_ADDRESS
+          # Cleanup also needs a session bus; wrap it the same way.
+          dbus-run-session -- bash -uo pipefail -c '
+            protonvpn disconnect || true
+            protonvpn signout || true
+          ' || true
 
-          protonvpn disconnect || true
-          protonvpn signout || true
           rm -rf "$HOME/.config/protonvpn" || true
           sudo rm -rf /etc/protonvpn || true
           sudo pkill -f protonvpn || true
