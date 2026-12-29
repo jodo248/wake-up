@@ -11,8 +11,6 @@ on:
 # ──────────────────────────────────────────────────────────────────────────
 # 🔧 THE ONLY PLACE TO CHANGE THE TARGET COUNTRY.
 #    ISO 3166-1 alpha-2 codes: https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2
-#    Examples: CH (Switzerland) · US (United States) · DE (Germany)
-#              NL (Netherlands)  · JP (Japan)        · CA (Canada)
 # ──────────────────────────────────────────────────────────────────────────
 env:
   TARGET_COUNTRY: 'CH'
@@ -32,9 +30,7 @@ jobs:
           wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.10_all.deb
           sudo dpkg -i protonvpn-stable-release_1.0.10_all.deb
 
-          # Belt-and-braces: explicitly install Proton's current signing key into the
-          # keyring the repo expects, so apt never hits NO_PUBKEY even if the release
-          # package changes again.
+          # Belt-and-braces: explicitly install Proton's current signing key
           wget -qO- https://repo.protonvpn.com/debian/public_key.asc \
             | sudo gpg --dearmor --yes -o /usr/share/keyrings/protonvpn-stable-archive-keyring.gpg
 
@@ -61,24 +57,17 @@ jobs:
           echo "::add-mask::$DISCORD_WEBHOOK_URL"
 
           # ── Headless GitHub runners have no session D-Bus ─────────────────
-          # The CLI unconditionally connects to the session bus before sign-in.
-          # `dbus-run-session` creates a private, properly-managed session bus
-          # and runs the wrapped command inside it. This is more reliable than
-          # `dbus-daemon --fork --print-address`, which fails with
-          # "Writing to pipe: Broken pipe" in containers.
-          #
-          # The entire sign-in → connect → verify → notify sequence runs inside
-          # the same session bus so the bus address stays valid throughout.
+          # Run the whole sign-in → connect → verify → notify sequence inside
+          # one dbus-run-session so DBUS_SESSION_BUS_ADDRESS stays valid.
           dbus-run-session -- bash -euo pipefail -c '
-            export PROTONVPN_USERNAME PROTONVPN_PASSWORD DISCORD_WEBHOOK_URL
             export COUNTRY
 
-            # Clean any stale user config from previous attempts.
             rm -rf "$HOME/.config/protonvpn" || true
 
-            # Non-interactive sign-in (quoted heredoc → no shell expansion).
-            # Runs as the normal user, NOT sudo.
-            expect <<"EOF"
+            # Write the expect script to a temp file so the heredoc is NOT
+            # nested inside this single-quoted bash -c string (that was the
+            # cause of "invalid command name EOF").
+            cat > /tmp/signin.exp <<"EXPECT_EOF"
             set timeout 60
             spawn protonvpn signin $env(PROTONVPN_USERNAME)
             expect {
@@ -86,7 +75,9 @@ jobs:
               timeout { puts "Timed out waiting for password prompt"; exit 1 }
             }
             expect eof
-            EOF
+            EXPECT_EOF
+
+            expect /tmp/signin.exp
 
             if ! protonvpn info > /dev/null 2>&1; then
               echo "❌ Sign-in failed. Check credentials and account status." >&2
@@ -167,7 +158,6 @@ jobs:
         run: |
           set -uo pipefail
 
-          # Cleanup also needs a session bus; wrap it the same way.
           dbus-run-session -- bash -uo pipefail -c '
             protonvpn disconnect || true
             protonvpn signout || true
