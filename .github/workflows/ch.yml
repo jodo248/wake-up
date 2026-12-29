@@ -26,11 +26,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y wget expect jq curl gnupg dbus dbus-x11
 
-          # Current official release package (1.0.10) — the old 1.0.4 carries a rotated key
           wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.10_all.deb
           sudo dpkg -i protonvpn-stable-release_1.0.10_all.deb
 
-          # Belt-and-braces: explicitly install Proton's current signing key
           wget -qO- https://repo.protonvpn.com/debian/public_key.asc \
             | sudo gpg --dearmor --yes -o /usr/share/keyrings/protonvpn-stable-archive-keyring.gpg
 
@@ -56,102 +54,105 @@ jobs:
           echo "::add-mask::$PROTONVPN_PASSWORD"
           echo "::add-mask::$DISCORD_WEBHOOK_URL"
 
-          # ── Headless GitHub runners have no session D-Bus ─────────────────
-          # Run the whole sign-in → connect → verify → notify sequence inside
-          # one dbus-run-session so DBUS_SESSION_BUS_ADDRESS stays valid.
-          dbus-run-session -- bash -euo pipefail -c '
-            export COUNTRY
+          # ── Write the expect script to a file ────────────────────────────
+          # The heredoc delimiter MUST be at column 0, so this must NOT be
+          # nested inside a `bash -c '...'` string. That was the cause of
+          # "here-document ... delimited by end-of-file (wanted `EXPECT_EOF')".
+          cat > /tmp/signin.exp <<'EXPECT_EOF'
+          set timeout 60
+          spawn protonvpn signin $env(PROTONVPN_USERNAME)
+          expect {
+            -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
+            timeout { puts "Timed out waiting for password prompt"; exit 1 }
+          }
+          expect eof
+          EXPECT_EOF
 
-            rm -rf "$HOME/.config/protonvpn" || true
+          # ── Write the main script to a file ──────────────────────────────
+          cat > /tmp/run.sh <<'MAIN_EOF'
+          #!/bin/bash
+          set -euo pipefail
 
-            # Write the expect script to a temp file so the heredoc is NOT
-            # nested inside this single-quoted bash -c string (that was the
-            # cause of "invalid command name EOF").
-            cat > /tmp/signin.exp <<"EXPECT_EOF"
-            set timeout 60
-            spawn protonvpn signin $env(PROTONVPN_USERNAME)
-            expect {
-              -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
-              timeout { puts "Timed out waiting for password prompt"; exit 1 }
-            }
-            expect eof
-            EXPECT_EOF
+          rm -rf "$HOME/.config/protonvpn" || true
 
-            expect /tmp/signin.exp
+          expect /tmp/signin.exp
 
-            if ! protonvpn info > /dev/null 2>&1; then
-              echo "❌ Sign-in failed. Check credentials and account status." >&2
-              exit 1
+          if ! protonvpn info > /dev/null 2>&1; then
+            echo "❌ Sign-in failed. Check credentials and account status." >&2
+            exit 1
+          fi
+          echo "✅ Sign-in successful."
+
+          SUCCESS=0
+          END_TIME=$(( $(date +%s) + 600 ))
+
+          while [ $(date +%s) -lt $END_TIME ]; do
+            echo "Attempting to connect to country: ${COUNTRY}"
+
+            if ! protonvpn connect --country "${COUNTRY}"; then
+              echo "User connect failed; retrying with sudo while preserving env..."
+              sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
+                protonvpn connect --country "${COUNTRY}"
             fi
-            echo "✅ Sign-in successful."
+            sleep 5
 
-            SUCCESS=0
-            END_TIME=$(( $(date +%s) + 600 ))
+            IP_INFO=$(curl -s https://ipinfo.io/json)
+            ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r '.country // empty')
+            CITY=$(echo "$IP_INFO" | jq -r '.city // "Unknown"')
+            IP=$(echo "$IP_INFO" | jq -r '.ip // empty')
 
-            while [ $(date +%s) -lt $END_TIME ]; do
-              echo "Attempting to connect to country: ${COUNTRY}"
+            echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
 
-              if ! protonvpn connect --country "${COUNTRY}"; then
-                echo "User connect failed; retrying with sudo while preserving env..."
-                sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
-                  protonvpn connect --country "${COUNTRY}"
-              fi
-              sleep 5
-
-              IP_INFO=$(curl -s https://ipinfo.io/json)
-              ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r ".country // empty")
-              CITY=$(echo "$IP_INFO" | jq -r ".city // \"Unknown\"")
-              IP=$(echo "$IP_INFO" | jq -r ".ip // empty")
-
-              echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
-
-              if [ -z "${ACTUAL_COUNTRY}" ]; then
-                echo "Could not determine exit country – disconnecting and retrying..."
-                protonvpn disconnect || true
-                sleep 2
-                continue
-              fi
-
-              if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
-                SUCCESS=1
-                break
-              else
-                echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
-                protonvpn disconnect || true
-                sleep 2
-              fi
-            done
-
-            if [ "${SUCCESS}" -ne 1 ]; then
-              echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
-              exit 1
+            if [ -z "${ACTUAL_COUNTRY}" ]; then
+              echo "Could not determine exit country – disconnecting and retrying..."
+              protonvpn disconnect || true
+              sleep 2
+              continue
             fi
 
-            FINAL_INFO=$(curl -s https://ipinfo.io/json)
-            FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r ".country // empty")
-            FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r ".city    // \"Unknown\"")
-            FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r ".region  // \"Unknown\"")
-            FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r ".org     // \"Unknown\"")
-            FINAL_IP=$(echo "$FINAL_INFO"      | jq -r ".ip      // empty")
-
-            echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
-
-            if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
-              echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
-              exit 1
+            if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
+              SUCCESS=1
+              break
+            else
+              echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
+              protonvpn disconnect || true
+              sleep 2
             fi
+          done
 
-            # ── Build the Discord message from the LIVE check ─────────────
-            FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
-            MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
+          if [ "${SUCCESS}" -ne 1 ]; then
+            echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
+            exit 1
+          fi
 
-            PAYLOAD=$(jq -n --arg content "$MESSAGE" "{content: \$content}")
+          FINAL_INFO=$(curl -s https://ipinfo.io/json)
+          FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r '.country // empty')
+          FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r '.city    // "Unknown"')
+          FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r '.region  // "Unknown"')
+          FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r '.org     // "Unknown"')
+          FINAL_IP=$(echo "$FINAL_INFO"      | jq -r '.ip      // empty')
 
-            echo "📨 Sending Discord notification..."
-            curl -sS -H "Content-Type: application/json" \
-                 -X POST --data-binary "$PAYLOAD" \
-                 "$DISCORD_WEBHOOK_URL"
-          '
+          echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
+
+          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
+            echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
+            exit 1
+          fi
+
+          FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
+          MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
+
+          PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
+
+          echo "📨 Sending Discord notification..."
+          curl -sS -H "Content-Type: application/json" \
+               -X POST --data-binary "$PAYLOAD" \
+               "$DISCORD_WEBHOOK_URL"
+          MAIN_EOF
+
+          chmod +x /tmp/run.sh
+          export COUNTRY
+          dbus-run-session -- bash /tmp/run.sh
 
       - name: Clean up VPN state and credentials
         if: always()
