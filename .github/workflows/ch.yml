@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y wget expect jq curl gnupg
+          sudo apt-get install -y wget expect jq curl gnupg dbus dbus-x11
 
           # Current official release package (1.0.10) — the old 1.0.4 carries a rotated key
           wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.10_all.deb
@@ -40,7 +40,6 @@ jobs:
 
           sudo apt-get update
           sudo apt-get install -y proton-vpn-cli
-     
 
       - name: Sign in, connect, verify, notify
         env:
@@ -61,23 +60,52 @@ jobs:
           echo "::add-mask::$PROTONVPN_PASSWORD"
           echo "::add-mask::$DISCORD_WEBHOOK_URL"
 
+          # ── Required on headless GitHub runners ───────────────────────────
+          # The CLI connects to the session D-Bus before sign-in. The runner
+          # has no session bus, so start one and export its address.
+          DBUS_SESSION_BUS_ADDRESS="$(
+            dbus-daemon --session --fork --print-address=1 --print-pid=1 \
+              | head -n 1
+          )"
+          export DBUS_SESSION_BUS_ADDRESS
+          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}"
+
+          # Clean any stale user config from previous attempts.
+          rm -rf "$HOME/.config/protonvpn" || true
+
           # Non-interactive sign-in (quoted heredoc → no shell expansion of password).
+          # Run as the normal user, NOT sudo — sudo resets DBUS_SESSION_BUS_ADDRESS
+          # and re-triggers InvalidAddressError.
           expect <<'EOF'
-          set timeout 30
-          spawn sudo protonvpn signin $env(PROTONVPN_USERNAME)
+          set timeout 60
+          spawn protonvpn signin $env(PROTONVPN_USERNAME)
           expect {
-            -re "(?i)password" { send "$env(PROTONVPN_PASSWORD)\r" }
+            -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
             timeout { puts "Timed out waiting for password prompt"; exit 1 }
           }
           expect eof
           EOF
+
+          if ! protonvpn info > /dev/null 2>&1; then
+            echo "❌ Sign-in failed. Check credentials and account status." >&2
+            exit 1
+          fi
+          echo "✅ Sign-in successful."
 
           SUCCESS=0
           END_TIME=$(( $(date +%s) + 600 ))
 
           while [ $(date +%s) -lt $END_TIME ]; do
             echo "Attempting to connect to country: ${COUNTRY}"
-            sudo protonvpn connect --country "${COUNTRY}"
+
+            # Connect as the normal user. If this runner's NetworkManager
+            # policy rejects the user, retry with sudo while preserving the
+            # D-Bus + HOME so the CLI still finds the sign-in config.
+            if ! protonvpn connect --country "${COUNTRY}"; then
+              echo "User connect failed; retrying with sudo while preserving env..."
+              sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
+                protonvpn connect --country "${COUNTRY}"
+            fi
             sleep 5
 
             IP_INFO=$(curl -s https://ipinfo.io/json)
@@ -89,7 +117,7 @@ jobs:
 
             if [ -z "${ACTUAL_COUNTRY}" ]; then
               echo "Could not determine exit country – disconnecting and retrying..."
-              sudo protonvpn disconnect
+              protonvpn disconnect || true
               sleep 2
               continue
             fi
@@ -99,7 +127,7 @@ jobs:
               break
             else
               echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
-              sudo protonvpn disconnect
+              protonvpn disconnect || true
               sleep 2
             fi
           done
@@ -143,7 +171,18 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
-          sudo protonvpn disconnect || true
-          sudo protonvpn signout || true
-          sudo rm -rf ~/.config/protonvpn /etc/protonvpn || true
+
+          # Recreate a D-Bus session for cleanup too; otherwise
+          # `protonvpn disconnect` / `signout` crash with the same
+          # InvalidAddressError.
+          DBUS_SESSION_BUS_ADDRESS="$(
+            dbus-daemon --session --fork --print-address=1 --print-pid=1 \
+              | head -n 1
+          )" || true
+          export DBUS_SESSION_BUS_ADDRESS
+
+          protonvpn disconnect || true
+          protonvpn signout || true
+          rm -rf "$HOME/.config/protonvpn" || true
+          sudo rm -rf /etc/protonvpn || true
           sudo pkill -f protonvpn || true
