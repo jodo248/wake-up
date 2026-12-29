@@ -135,15 +135,35 @@ jobs:
             exit 1
           fi
 
-          FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
-          MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
+          FLAG_EMOJI=$(python3 -c "cc = '${FINAL_COUNTRY}'.upper()print(''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in cc) if len(cc) == 2 else '🏳️')")
 
-          PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          TITLE="${FLAG_EMOJI} **Connected to ${FINAL_COUNTRY}**"
+          DESCRIPTION="**IP:** **\`${FINAL_IP}\`**\n**Location:** ${FINAL_CITY}, ${FINAL_REGION}\n**ISP:** **${FINAL_ORG}**"
+          COLOR=3066993  # green
+
+          PAYLOAD=$(jq -n \
+            --arg title "$TITLE" \
+            --arg desc "$DESCRIPTION" \
+            --argjson color "$COLOR" \
+            --arg run_url "$RUN_URL" \
+            '{
+              embeds: [{
+                title: $title,
+                description: $desc,
+                color: $color,
+                fields: [
+                  {name: "Triggered by", value: "Scheduled / Manual Run", inline: true},
+                  {name: "Workflow run", value: ("[View logs](" + $run_url + ")"), inline: true}
+                ],
+                footer: {text: "Wake-Up · GitHub Actions"}
+              }]
+            }')
 
           echo "📨 Sending Discord notification..."
           curl -sS -H "Content-Type: application/json" \
                -X POST --data-binary "$PAYLOAD" \
-               "$DISCORD_WEBHOOK_URL"
+               "$DISCORD_WEBHOOK_URL
           MAIN_EOF
 
           chmod +x /tmp/run.sh
