@@ -1,0 +1,189 @@
+name: RO
+
+on:
+  # Automatic monthly run (1st of the month, 00:00 UTC).
+  schedule:
+    - cron: '0 0 1 * *'
+
+  # Manual run (Actions tab) or external run (cron-job.org dispatch API).
+  workflow_dispatch:
+
+# ──────────────────────────────────────────────────────────────────────────
+# 🔧 THE ONLY PLACE TO CHANGE THE TARGET COUNTRY.
+#    ISO 3166-1 alpha-2 codes: https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2
+# ──────────────────────────────────────────────────────────────────────────
+env:
+  TARGET_COUNTRY: 'RO'
+
+jobs:
+  RO:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install ProtonVPN CLI and dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget expect jq curl gnupg dbus dbus-x11
+
+          wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.10_all.deb
+          sudo dpkg -i protonvpn-stable-release_1.0.10_all.deb
+
+          wget -qO- https://repo.protonvpn.com/debian/public_key.asc \
+            | sudo gpg --dearmor --yes -o /usr/share/keyrings/protonvpn-stable-archive-keyring.gpg
+
+          sudo apt-get update
+          sudo apt-get install -y proton-vpn-cli
+
+      - name: Sign in, connect, verify, notify
+        env:
+          PROTONVPN_USERNAME: ${{ secrets.PROTONVPN_USERNAME_4 }}
+          PROTONVPN_PASSWORD: ${{ secrets.PROTONVPN_PASSWORD }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          set -euo pipefail
+
+          COUNTRY=$(echo "${TARGET_COUNTRY}" | tr 'a-z' 'A-Z')
+          if [ -z "${COUNTRY}" ]; then
+            echo "❌ TARGET_COUNTRY is empty." >&2
+            exit 1
+          fi
+          echo "🌍 Target country: ${COUNTRY}"
+
+          echo "::add-mask::$PROTONVPN_USERNAME"
+          echo "::add-mask::$PROTONVPN_PASSWORD"
+          echo "::add-mask::$DISCORD_WEBHOOK_URL"
+
+          # ── Write the expect script to a file ────────────────────────────
+          # The heredoc delimiter MUST be at column 0, so this must NOT be
+          # nested inside a `bash -c '...'` string. That was the cause of
+          # "here-document ... delimited by end-of-file (wanted `EXPECT_EOF')".
+          cat > /tmp/signin.exp <<'EXPECT_EOF'
+          set timeout 60
+          spawn protonvpn signin $env(PROTONVPN_USERNAME)
+          expect {
+            -re "(?i)(password|passphrase)" { send "$env(PROTONVPN_PASSWORD)\r" }
+            timeout { puts "Timed out waiting for password prompt"; exit 1 }
+          }
+          expect eof
+          EXPECT_EOF
+
+          # ── Write the main script to a file ──────────────────────────────
+          cat > /tmp/run.sh <<'MAIN_EOF'
+          #!/bin/bash
+          set -euo pipefail
+
+          rm -rf "$HOME/.config/protonvpn" || true
+
+          expect /tmp/signin.exp
+
+          if ! protonvpn info > /dev/null 2>&1; then
+            echo "❌ Sign-in failed. Check credentials and account status." >&2
+            exit 1
+          fi
+          echo "✅ Sign-in successful."
+
+          SUCCESS=0
+          END_TIME=$(( $(date +%s) + 600 ))
+
+          while [ $(date +%s) -lt $END_TIME ]; do
+            echo "Attempting to connect to country: ${COUNTRY}"
+
+          protonvpn connect || echo "Connect attempt failed, will retry in loop..."
+          sleep 5
+
+            IP_INFO=$(curl -s https://ipinfo.io/json)
+            ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r '.country // empty')
+            CITY=$(echo "$IP_INFO" | jq -r '.city // "Unknown"')
+            IP=$(echo "$IP_INFO" | jq -r '.ip // empty')
+
+            echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
+
+            if [ -z "${ACTUAL_COUNTRY}" ]; then
+              echo "Could not determine exit country – disconnecting and retrying..."
+              protonvpn disconnect || true
+              sleep 2
+              continue
+            fi
+
+            if [ "${ACTUAL_COUNTRY}" = "${ACTUAL_COUNTRY}" ]; then
+              SUCCESS=1
+              break
+            else
+              echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
+              protonvpn disconnect || true
+              sleep 2
+            fi
+          done
+
+          if [ "${SUCCESS}" -ne 1 ]; then
+            echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
+            exit 1
+          fi
+
+          FINAL_INFO=$(curl -s https://ipinfo.io/json)
+          FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r '.country // empty')
+          FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r '.city    // "Unknown"')
+          FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r '.region  // "Unknown"')
+          FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r '.org     // "Unknown"')
+          FINAL_IP=$(echo "$FINAL_INFO"      | jq -r '.ip      // empty')
+
+          echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
+
+          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${FINAL_COUNTRY}" ]; then
+            echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
+            exit 1
+          fi
+
+          FLAG_EMOJI=$(python3 -c "
+          cc = '${FINAL_COUNTRY}'.upper()
+          print(''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in cc) if len(cc) == 2 else '🏳️')
+          ")
+
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          TITLE="${FLAG_EMOJI} **Connected to ${FINAL_COUNTRY}** ${FLAG_EMOJI}"
+          DESCRIPTION=$(printf '**IP:** **`%s`**\n**Location:** %s, %s\n**ISP:** %s' \
+            "${FINAL_IP}" "${FINAL_CITY}" "${FINAL_REGION}" "${FINAL_ORG}")
+          COLOR=3066993  # green
+
+          PAYLOAD=$(jq -n \
+            --arg title "$TITLE" \
+            --arg desc "$DESCRIPTION" \
+            --argjson color "$COLOR" \
+            --arg run_url "$RUN_URL" \
+            '{
+              embeds: [{
+                title: $title,
+                description: $desc,
+                color: $color,
+                fields: [
+                  {name: "Triggered by", value: "Scheduled / Manual Run", inline: true},
+                  {name: "Workflow run", value: ("[View logs](" + $run_url + ")"), inline: true}
+                ],
+                footer: {text: "Wake-Up · GitHub Actions"}
+              }]
+            }')
+
+          echo "📨 Sending Discord notification..."
+          curl -sS -H "Content-Type: application/json" \
+               -X POST --data-binary "$PAYLOAD" \
+               "$DISCORD_WEBHOOK_URL"
+          MAIN_EOF
+
+          chmod +x /tmp/run.sh
+          export COUNTRY
+          dbus-run-session -- bash /tmp/run.sh
+
+      - name: Clean up VPN state and credentials
+        if: always()
+        run: |
+          set -uo pipefail
+
+          dbus-run-session -- bash -uo pipefail -c '
+            protonvpn disconnect || true
+            protonvpn signout || true
+          ' || true
+
+          rm -rf "$HOME/.config/protonvpn" || true
+          sudo rm -rf /etc/protonvpn || true
+          sudo pkill -f protonvpn || true
