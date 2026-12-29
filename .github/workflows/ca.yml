@@ -16,7 +16,7 @@ env:
   TARGET_COUNTRY: 'CA'
 
 jobs:
-  vpn:
+  CA:
     runs-on: ubuntu-24.04
 
     steps:
