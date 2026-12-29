@@ -34,9 +34,9 @@ jobs:
 
       - name: Sign in, connect, verify, notify
         env:
-          PROTONVPN_USERNAME: ${{ secrets.PROTONVPN_USERNAME }}
+          PROTONVPN_USERNAME: ${{ secrets.PROTONVPN_USERNAME_1 }}
           PROTONVPN_PASSWORD: ${{ secrets.PROTONVPN_PASSWORD }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK }}
         run: |
           set -euo pipefail
 
