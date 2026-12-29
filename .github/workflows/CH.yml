@@ -1,9 +1,9 @@
-name: ProtonVPN Connect & Verify
+name: CH
 
 on:
   # Automatic monthly run (1st of the month, 08:00 UTC).
   schedule:
-    - cron: '0 8 1 * *'
+    - cron: '0 0 1 * *'
 
   # Manual run (Actions tab) or external run (cron-job.org dispatch API).
   workflow_dispatch:
@@ -119,7 +119,7 @@ jobs:
 
           # ── Build the Discord message from the LIVE check ─────────────────
           FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
-          MESSAGE="✅ **${FINAL_COUNTRY}** connected · IP \`${FINAL_IP}\` · ${FINAL_CITY}, ${FINAL_REGION} · ISP ${FINAL_ORG} · ${FLAG_URL}"
+          MESSAGE="✅ **${FINAL_COUNTRY}** | **IP: \`${FINAL_IP}\`** | **${FINAL_CITY}, ${FINAL_REGION}** | ISP: ${FINAL_ORG} | ${FLAG_URL}"
 
           # jq -n --arg guarantees valid JSON even if city/ISP contains quotes
           PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
