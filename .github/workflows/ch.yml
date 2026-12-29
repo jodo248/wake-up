@@ -89,12 +89,8 @@ jobs:
           while [ $(date +%s) -lt $END_TIME ]; do
             echo "Attempting to connect to country: ${COUNTRY}"
 
-            if ! protonvpn connect; then
-              echo "User connect failed; retrying with sudo while preserving env..."
-              sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
-                protonvpn connect
-            fi
-            sleep 5
+          protonvpn connect || echo "Connect attempt failed, will retry in loop..."
+          sleep 5
 
             IP_INFO=$(curl -s https://ipinfo.io/json)
             ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r '.country // empty')
