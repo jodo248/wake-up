@@ -26,11 +26,21 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y wget expect jq curl
-          wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.4_all.deb
-          sudo dpkg -i protonvpn-stable-release_1.0.4_all.deb
+          sudo apt-get install -y wget expect jq curl gnupg
+
+          # Current official release package (1.0.10) — the old 1.0.4 carries a rotated key
+          wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.10_all.deb
+          sudo dpkg -i protonvpn-stable-release_1.0.10_all.deb
+
+          # Belt-and-braces: explicitly install Proton's current signing key into the
+          # keyring the repo expects, so apt never hits NO_PUBKEY even if the release
+          # package changes again.
+          wget -qO- https://repo.protonvpn.com/debian/public_key.asc \
+            | sudo gpg --dearmor --yes -o /usr/share/keyrings/protonvpn-stable-archive-keyring.gpg
+
           sudo apt-get update
           sudo apt-get install -y proton-vpn-cli
+     
 
       - name: Sign in, connect, verify, notify
         env:
