@@ -142,7 +142,7 @@ jobs:
 
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           TITLE="${FLAG_EMOJI} **Connected to ${FINAL_COUNTRY}** ${FLAG_EMOJI}"
-          DESCRIPTION=$(printf '**IP:** **`%s`**\n**Location:** %s, %s\n**ISP:** **%s**' \
+          DESCRIPTION=$(printf '**IP:** **`%s`**\n**Location:** %s, %s\n**ISP:** %s' \
             "${FINAL_IP}" "${FINAL_CITY}" "${FINAL_REGION}" "${FINAL_ORG}")
           COLOR=3066993  # green
 
