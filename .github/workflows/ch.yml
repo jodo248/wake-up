@@ -135,7 +135,10 @@ jobs:
             exit 1
           fi
 
-          FLAG_EMOJI=$(python3 -c "cc = '${FINAL_COUNTRY}'.upper()print(''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in cc) if len(cc) == 2 else '🏳️')")
+          FLAG_EMOJI=$(python3 -c "
+          cc = '${FINAL_COUNTRY}'.upper()
+          print(''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in cc) if len(cc) == 2 else '🏳️')
+          ")
 
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           TITLE="${FLAG_EMOJI} **Connected to ${FINAL_COUNTRY}**"
