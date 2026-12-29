@@ -166,7 +166,7 @@ jobs:
           echo "📨 Sending Discord notification..."
           curl -sS -H "Content-Type: application/json" \
                -X POST --data-binary "$PAYLOAD" \
-               "$DISCORD_WEBHOOK_URL
+               "$DISCORD_WEBHOOK_URL"
           MAIN_EOF
 
           chmod +x /tmp/run.sh
