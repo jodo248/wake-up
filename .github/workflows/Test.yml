@@ -1,0 +1,139 @@
+name: ProtonVPN Connect & Verify
+
+on:
+  # Automatic monthly run (1st of the month, 08:00 UTC).
+  schedule:
+    - cron: '0 8 1 * *'
+
+  # Manual run (Actions tab) or external run (cron-job.org dispatch API).
+  workflow_dispatch:
+
+# ──────────────────────────────────────────────────────────────────────────
+# 🔧 THE ONLY PLACE TO CHANGE THE TARGET COUNTRY.
+#    ISO 3166-1 alpha-2 codes: https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2
+#    Examples: CH (Switzerland) · US (United States) · DE (Germany)
+#              NL (Netherlands)  · JP (Japan)        · CA (Canada)
+# ──────────────────────────────────────────────────────────────────────────
+env:
+  TARGET_COUNTRY: 'CH'
+
+jobs:
+  vpn:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install ProtonVPN CLI and dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget expect jq curl
+          wget https://repo.protonvpn.com/debian/dists/stable/main/binary-all/protonvpn-stable-release_1.0.4_all.deb
+          sudo dpkg -i protonvpn-stable-release_1.0.4_all.deb
+          sudo apt-get update
+          sudo apt-get install -y proton-vpn-cli
+
+      - name: Sign in, connect, verify, notify
+        env:
+          PROTONVPN_USERNAME: ${{ secrets.PROTONVPN_USERNAME }}
+          PROTONVPN_PASSWORD: ${{ secrets.PROTONVPN_PASSWORD }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+
+          COUNTRY=$(echo "${TARGET_COUNTRY}" | tr 'a-z' 'A-Z')
+          if [ -z "${COUNTRY}" ]; then
+            echo "❌ TARGET_COUNTRY is empty." >&2
+            exit 1
+          fi
+          echo "🌍 Target country: ${COUNTRY}"
+
+          echo "::add-mask::$PROTONVPN_USERNAME"
+          echo "::add-mask::$PROTONVPN_PASSWORD"
+          echo "::add-mask::$DISCORD_WEBHOOK_URL"
+
+          # Non-interactive sign-in (quoted heredoc → no shell expansion of password).
+          expect <<'EOF'
+          set timeout 30
+          spawn sudo protonvpn signin $env(PROTONVPN_USERNAME)
+          expect {
+            -re "(?i)password" { send "$env(PROTONVPN_PASSWORD)\r" }
+            timeout { puts "Timed out waiting for password prompt"; exit 1 }
+          }
+          expect eof
+          EOF
+
+          SUCCESS=0
+          END_TIME=$(( $(date +%s) + 600 ))
+
+          while [ $(date +%s) -lt $END_TIME ]; do
+            echo "Attempting to connect to country: ${COUNTRY}"
+            sudo protonvpn connect --country "${COUNTRY}"
+            sleep 5
+
+            IP_INFO=$(curl -s https://ipinfo.io/json)
+            ACTUAL_COUNTRY=$(echo "$IP_INFO" | jq -r '.country // empty')
+            CITY=$(echo "$IP_INFO" | jq -r '.city // "Unknown"')
+            IP=$(echo "$IP_INFO" | jq -r '.ip // empty')
+
+            echo "Current IP: ${IP:-<none>} | Country: ${ACTUAL_COUNTRY:-<none>} | City: ${CITY}"
+
+            if [ -z "${ACTUAL_COUNTRY}" ]; then
+              echo "Could not determine exit country – disconnecting and retrying..."
+              sudo protonvpn disconnect
+              sleep 2
+              continue
+            fi
+
+            if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
+              SUCCESS=1
+              break
+            else
+              echo "Not in ${COUNTRY} yet (detected: ${ACTUAL_COUNTRY}) – disconnecting and retrying..."
+              sudo protonvpn disconnect
+              sleep 2
+            fi
+          done
+
+          if [ "${SUCCESS}" -ne 1 ]; then
+            echo "❌ Failed to connect to ${COUNTRY} within 10 minutes." >&2
+            exit 1
+          fi
+
+          # ── Re-verify the live exit IP right before notifying ─────────────
+          # Guards against a VPN drop in the seconds between the last loop
+          # check and the Discord POST. The values sent are the ones from
+          # THIS fresh check — i.e. the real, current IP at notification time.
+          FINAL_INFO=$(curl -s https://ipinfo.io/json)
+          FINAL_COUNTRY=$(echo "$FINAL_INFO" | jq -r '.country // empty')
+          FINAL_CITY=$(echo "$FINAL_INFO"    | jq -r '.city    // "Unknown"')
+          FINAL_REGION=$(echo "$FINAL_INFO"  | jq -r '.region  // "Unknown"')
+          FINAL_ORG=$(echo "$FINAL_INFO"     | jq -r '.org     // "Unknown"')
+          FINAL_IP=$(echo "$FINAL_INFO"      | jq -r '.ip      // empty')
+
+          echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
+
+          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
+            echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
+            exit 1
+          fi
+
+          # ── Build the Discord message from the LIVE check ─────────────────
+          FLAG_URL="https://cdn.ipinfo.io/static/images/countries-flags/${FINAL_COUNTRY}.svg"
+          MESSAGE="✅ **${FINAL_COUNTRY}** connected · IP \`${FINAL_IP}\` · ${FINAL_CITY}, ${FINAL_REGION} · ISP ${FINAL_ORG} · ${FLAG_URL}"
+
+          # jq -n --arg guarantees valid JSON even if city/ISP contains quotes
+          PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
+
+          echo "📨 Sending Discord notification..."
+          curl -sS -H "Content-Type: application/json" \
+               -X POST --data-binary "$PAYLOAD" \
+               "$DISCORD_WEBHOOK_URL"
+
+      - name: Clean up VPN state and credentials
+        if: always()
+        run: |
+          set -uo pipefail
+          sudo protonvpn disconnect || true
+          sudo protonvpn signout || true
+          sudo rm -rf ~/.config/protonvpn /etc/protonvpn || true
+          sudo pkill -f protonvpn || true
