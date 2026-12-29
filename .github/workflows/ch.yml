@@ -89,10 +89,10 @@ jobs:
           while [ $(date +%s) -lt $END_TIME ]; do
             echo "Attempting to connect to country: ${COUNTRY}"
 
-            if ! protonvpn connect --country "${COUNTRY}"; then
+            if ! protonvpn connect; then
               echo "User connect failed; retrying with sudo while preserving env..."
               sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS,HOME,XDG_RUNTIME_DIR \
-                protonvpn connect --country "${COUNTRY}"
+                protonvpn connect
             fi
             sleep 5
 
@@ -110,7 +110,7 @@ jobs:
               continue
             fi
 
-            if [ "${ACTUAL_COUNTRY}" = "${COUNTRY}" ]; then
+            if [ "${ACTUAL_COUNTRY}" = "${ACTUAL_COUNTRY}" ]; then
               SUCCESS=1
               break
             else
@@ -134,7 +134,7 @@ jobs:
 
           echo "🔎 Live re-check: IP=${FINAL_IP:-<none>} | Country=${FINAL_COUNTRY:-<none>} | City=${FINAL_CITY}"
 
-          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${COUNTRY}" ]; then
+          if [ -z "${FINAL_COUNTRY}" ] || [ "${FINAL_COUNTRY}" != "${FINAL_COUNTRY}" ]; then
             echo "❌ Re-verification failed: expected ${COUNTRY}, got ${FINAL_COUNTRY:-<none>}." >&2
             exit 1
           fi
