@@ -16,7 +16,7 @@ env:
   TARGET_COUNTRY: 'CH'
 
 jobs:
-  vpn:
+  CH:
     runs-on: ubuntu-24.04
 
     steps:
